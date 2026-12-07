@@ -1,0 +1,10 @@
+# Never commit raw network captures containing private MACs/IDs
+*.pcap
+*.pcapng
+*.log
+*.zip
+
+# Python
+__pycache__/
+*.pyc
+.venv/
