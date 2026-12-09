@@ -14,6 +14,7 @@ Reverse engineering, security auditing, and achieving **100% cloud-free local co
   - [2. Local Protocol Inspection in Wireshark (`TCP:5555`)](#2-local-protocol-inspection-in-wireshark-tcp5555)
   - [3. DPID Mapping & Live Energy Calibration](#3-dpid-mapping--live-energy-calibration)
   - [4. Cloud Isolation (MikroTik) & Cold-Boot Offline Test](#4-cloud-isolation-mikrotik--cold-boot-offline-test)
+  - [5. Cloud Traffic Security Audit (`HTTP:80` & `TCP:8899`)](#5-cloud-traffic-security-audit-http80--tcp8899)
 - [Tagged Protocol & DPID Reference](#tagged-protocol--dpid-reference)
 - [Linux CLI Controller Usage](#linux-cli-controller-usage)
 - [Security Findings & Hardening](#security-findings--hardening)
@@ -40,7 +41,7 @@ Upon opening the smart plug enclosure (disconnected from AC mains), visual PCB i
 </table>
 
 * **Main Wi-Fi/BLE SoC**: **Lightning Semiconductor `LN882HKI`** (`M32BY T16 ANB M 2604`, QFN-32) paired with a `40.000 MHz` crystal (`X1`) — *not* an ESP32/ESP8266.
-* **Exposed PCB Test Pads**: No traditional `RX`/`TX` pin header labels, but fine test pads are present around the SoC labeled **`3V3`**, **`GND`**, **`EN`** (`CEN`/Reset), **`A9`** (`PA9`/BOOT1), **`A3`** (`PA3`/`UART0 RX0`), **`B9`** (`PB9`), plus an unlabeled pad directly left of `A3` (likely `PA2`/`UART0 TX0` — verify via continuity to QFN pin #10).
+* **Exposed PCB Test Pads**: No traditional `RX`/`TX` pin header labels, but fine test pads are present around the SoC labeled **`3V3`**, **`GND`**, **`EN`** (`CEN`/Reset), **`A9`** (`PA9`/BOOT1), **`A3`** (`PA3`/`UART0 RX0`), **`B9`** (`PB9`), plus an unlabeled pad directly left of `A3` **physically verified via multimeter continuity (`1.8 Ω`) to QFN-32 Pin #10 (`PA2`/`UART0 TX0`)**.
 * **Energy Metering Stage**: SOIC-8 metering IC (`U2`, BL0937/HLW8012 class) coupled with a **`R001` (`1 mΩ`) current shunt** — responsible for the live `V / mA / W / kWh` telemetry exposed over `TCP:5555`.
 * **Power Supply Stage**: **`BP2525`** (`U1`) **non-isolated** AC-DC buck converter (explaining why probing/soldering while plugged into AC mains is strictly hazardous).
 * **Default Provisioning SSID**: `Cozy_Life_<last4mac>` (e.g., `Cozy_Life_e9de`).
@@ -99,6 +100,23 @@ We isolated the plug completely from the internet via MikroTik (`ether1` = WAN i
 
 ![CLI offline local control and cold-boot test](docs/images/03-cli-control-and-telemetry.png)
 
+### 5. Cloud Traffic Security Audit (`HTTP:80` & `TCP:8899`)
+
+To evaluate what data leaves the local network when cloud access is allowed, we performed a **passive packet capture** on the MikroTik `bridge-local` interface (`/tool sniffer`) while the plug reconnected to vendor servers (all device identifiers and keys redacted below):
+
+![Wireshark cleartext cloud HTTP:80 and TCP:8899 audit](docs/images/05-wireshark-cloud-cleartext-audit.png)
+
+Key passive audit observations:
+* **Hardcoded External DNS (`1.1.1.1:53`)**: Despite DHCP advertising a local DNS resolver (`192.168.10.10`), the firmware queried `api-us.doiting.com` directly via `1.1.1.1:53` — showing that DNS-only blocking (e.g., Pi-hole) can be bypassed without router-level WAN firewall rules.
+* **Cleartext HTTP Status & OTA Check (`POST http://api-us.doiting.com/api/v2/device/status`, Port `80`)**:
+  * Sent with `User-Agent: DoHome-HTTP-Client/2.1` (confirming the DoHome/Doiting firmware stack), transmitting `device_id`, the 32-character secret **`device_key`**, and `firmware_version` **without TLS (`CWE-319`)**.
+  * The server responded over plaintext HTTP with `uid`, `tcp_host`, `tcp_port`, and OTA metadata fields (`firmware_version`, `download_url`) — indicating an unencrypted OTA check channel (**`CWE-494`** risk if firmware signatures are not strictly enforced).
+* **Cleartext Cloud Pub/Sub Broker (`50.116.19.128:8899`)**:
+  * Uses plaintext URL-encoded framing (`cmd=subscribe`, `cmd=keep`, `cmd=publish`) carrying `device_key`, switch commands, and live power telemetry without TLS or payload HMAC (**`CWE-319` / `CWE-345`**).
+* **Additional DPID Confirmed**: Cloud polling (`Frame #63–#64`) queried `[18, 19, 32]` and received `{"18":2,"19":1,"32":1}`, confirming **`DPID 32`** (*Overcurrent Protection*) is supported locally.
+
+> **Resulting Best Practice:** Keeping the MikroTik `out-interface=ether1 action=drop` rule permanently active (bound to both IP and MAC + static DHCP lease — blocking >15,700 outbound call-home packets in our lab) eliminates all cleartext cloud credential leakage while retaining 100% local functionality.
+
 ---
 
 ## Tagged Protocol & DPID Reference
@@ -126,6 +144,7 @@ Every frame uses the envelope `{"cmd":<int>,"pv":0,"sn":"<epoch_ms>","msg":{...}
 | `[DPID_27_CURRENT]` | `27` | int | `1:1` (`mA`) | Live AC current draw |
 | `[DPID_28_POWER]` | `28` | int | `1:1` (`W`) | Live active power draw |
 | `[DPID_29_VOLTAGE]` | `29` | int | `1:1` (`V`) | Live AC line voltage |
+| `[DPID_32_OCP]` | `32` | int | `1` = enabled | Overcurrent protection flag |
 | `[DPID_42_TOTAL_ELE]` | `42` | int | ÷ `1000` (`kWh`) | Cumulative energy persisted in flash NVS |
 | `[DPID_61_70_PROT]` | `61–70` | int | `255`/`65535` = unset | Over-voltage / over-current / over-power thresholds |
 | `[DPID_72_STATUS]` | `72` | int | flag | Internal timer / status indicator |
@@ -152,17 +171,23 @@ export COZYLIFE_IP="192.168.10.15"
 # 4. Change config DPIDs (e.g. LED indicator DPID 19) or send raw JSON RPC
 ./cozylife_ctl.py set 19 0
 ./cozylife_ctl.py raw 2 '{"attr":[0]}'
+
+# 5. Live telemetry watcher + optional smart charger auto-cutoff (OFF if <= 1.5 W for 5 polls)
+./cozylife_ctl.py watch --interval 10 --auto-off-w 1.5 --hold 5
 ```
 
 ---
 
 ## Security Findings & Hardening
 
-| Finding | Severity | Technical Observation | Mitigation |
-| :--- | :---: | :--- | :--- |
-| **Unauthenticated Plaintext RPC (`5555/tcp`)** | High (LAN) | Any host on the same Wi-Fi/LAN can read power telemetry, dump device metadata, and toggle AC relay without credentials or TLS. | Place IoT plugs on an isolated IoT VLAN and restrict `TCP:5555` to trusted controller IPs only. |
-| **Embedded lwIP Socket Exhaustion** | Medium (LAN) | Rapid sequential TCP connections temporarily exhaust `LN882HKI` lwIP PCB/`TIME_WAIT` slots, causing brief `TimeoutError` DoS (~10s recovery). | Rate-limit client polling and firewall `5555/tcp` from untrusted LAN hosts. |
-| **Persistent Cloud Call-Home (`50.116.19.128:8899`)** | Info / Privacy | Maintains a permanent outbound TCP link to third-party cloud despite not needing it for local control. | Drop outbound WAN forwarding on router (`out-interface=ether1 action=drop`) + assign static DHCP lease. |
+| Finding | CWE | Severity | Technical Observation | Mitigation |
+| :--- | :---: | :---: | :--- | :--- |
+| **Cleartext Cloud `device_key` & Telemetry (`HTTP:80` & `TCP:8899`)** | `CWE-319` | **High** | Both `api-us.doiting.com:80` and broker `50.116.19.128:8899` run without TLS, transmitting the 32-char `device_key`, `uid`, and power telemetry in cleartext. | Block all outbound WAN forwarding on router (`src-mac-address` + `out-interface=ether1 action=drop`) + static DHCP lease. |
+| **Unencrypted OTA Metadata Channel (`HTTP:80`)** | `CWE-494` | **High** | Firmware update checks (`firmware_version`, `download_url`, `tcp_host`) are fetched over plaintext HTTP port `80` without TLS. | Isolate plug from WAN permanently; vendor fix requires HTTPS + signed OTA binaries. |
+| **Unauthenticated Plaintext Local RPC (`5555/tcp`)** | `CWE-306` | **High (LAN)** | Any host on the same Wi-Fi/LAN can read power telemetry, dump device metadata, and toggle AC relay without credentials or TLS. | Place IoT plugs on an isolated IoT VLAN and whitelist `TCP:5555` to trusted controller IPs only. |
+| **Unsigned Cloud Control Messages (`TCP:8899`)** | `CWE-345` | **Medium** | Incoming cloud commands (`cmd=publish`) lack TLS and cryptographic message authentication (HMAC). | Eliminated once WAN egress is blocked and only local control is used. |
+| **Embedded lwIP Socket Exhaustion** | `CWE-400` | **Medium (LAN)** | Rapid sequential TCP connections temporarily exhaust `LN882HKI` lwIP PCB/`TIME_WAIT` slots, causing brief `TimeoutError` (~10s recovery). | Rate-limit client polling and firewall `5555/tcp` from untrusted LAN hosts. |
+| **External DNS Fallback (`1.1.1.1:53`)** | — | **Low / Info** | Queries `1.1.1.1:53` directly despite a local DNS server advertised by DHCP, bypassing DNS-only adblock/IoT filters. | Enforce router-level L3/L4 egress drop rather than relying solely on DNS sinkholes. |
 
 ---
 
@@ -175,7 +200,7 @@ If you later choose to dump flash or replace stock firmware with **OpenBeken (Op
 
 | `LN882HKI` Pin | PCB Pad (`WH_EU_(N) V08`) | Role | Connection |
 | :--- | :---: | :--- | :--- |
-| **`PA2`** (IC Pin #10) | Pad left of `A3` *(verify continuity)* | `UART0 TX` | Connect to USB-TTL **RX** |
+| **`PA2`** (IC Pin #10) | Pad left of `A3` *(verified: `1.8 Ω`)* | `UART0 TX` | Connect to USB-TTL **RX** |
 | **`PA3`** | **`A3`** | `UART0 RX` | Connect to USB-TTL **TX** |
 | **`PA9`** | **`A9`** | `BOOT1` | Pull to **GND** on boot to enter serial download mode |
 | **`CEN`** | **`EN`** | `Reset / Chip Enable` | Momentary pull to **GND** to reset |

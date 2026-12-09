@@ -5,7 +5,6 @@ import concurrent.futures
 import json
 import os
 import socket
-import sys
 import time
 
 # --- [TRANSPORT] Unauthenticated Plaintext JSON over TCP ---
@@ -25,21 +24,46 @@ DPID_ADDED_ENERGY = 26   # [DPID_26_ADD_ELE]   Session/added energy (raw / 1000 
 DPID_CURRENT = 27        # [DPID_27_CURRENT]   Real-time current (mA, scale 1:1)
 DPID_POWER = 28          # [DPID_28_POWER]     Real-time active power (W, scale 1:1)
 DPID_VOLTAGE = 29        # [DPID_29_VOLTAGE]   Real-time line voltage (V, scale 1:1)
+DPID_OVERCURRENT = 32    # [DPID_32_OCP]       Overcurrent protection flag (1=enabled)
 DPID_TOTAL_ENERGY = 42   # [DPID_42_TOTAL_ELE] Persistent total energy in flash (raw / 1000 = kWh)
 DPID_TIMER_STATUS = 72   # [DPID_72_STATUS]    Internal timer / last-off status flag
 
 
-def rpc(ip: str, cmd: int, msg: dict, timeout: float = 3.0) -> dict:
+def rpc(ip: str, cmd: int, msg: dict, timeout: float = 3.0, quiet: bool = False) -> dict:
     payload = {"cmd": cmd, "pv": 0, "sn": str(int(time.time() * 1000)), "msg": msg}
     raw = (json.dumps(payload, separators=(",", ":")) + "\r\n").encode()
-    print(f"TX: {raw.decode().strip()}")
+    if not quiet:
+        print(f"TX: {raw.decode().strip()}")
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(timeout)
         s.connect((ip, COZYLIFE_PORT))
         s.sendall(raw)
         rx = s.recv(4096).decode(errors="replace").strip()
-    print(f"RX: {rx}")
+    if not quiet:
+        print(f"RX: {rx}")
     return json.loads(rx) if rx else {}
+
+
+def read_status(ip: str, quiet: bool = False) -> dict:
+    d = {}
+    # Split into 2 small batches to stay within LN882H JSON buffer limits
+    for batch in (
+        [DPID_SWITCH, DPID_COUNTDOWN, DPID_POWER_ON, DPID_LED, DPID_OVERCURRENT],
+        [DPID_ADDED_ENERGY, DPID_CURRENT, DPID_POWER, DPID_VOLTAGE, DPID_TOTAL_ENERGY, DPID_TIMER_STATUS],
+    ):
+        res = rpc(ip, CMD_QUERY, {"attr": batch}, quiet=quiet)
+        d.update(res.get("msg", {}).get("data", {}))
+    return d
+
+
+def format_status(d: dict) -> str:
+    state = "ON" if d.get("1") else "OFF"
+    total_kwh = (d.get("42", 0) or 0) / 1000
+    return (
+        f"Switch: {state} | {d.get('29')} V | {d.get('27')} mA | {d.get('28')} W | "
+        f"Total: {total_kwh:.3f} kWh | PowerOn(18)={d.get('18')} | LED(19)={d.get('19')} | "
+        f"OCP(32)={d.get('32')} | Countdown(2)={d.get('2')}s"
+    )
 
 
 def scan_subnet(prefix: str) -> None:
@@ -75,6 +99,10 @@ def main() -> None:
     sub.add_parser("status", help="Read switch, config & live energy telemetry (cmd 2)")
     sub.add_parser("on", help="Turn relay ON (cmd 3, dpid 1=1)")
     sub.add_parser("off", help="Turn relay OFF (cmd 3, dpid 1=0)")
+    s_watch = sub.add_parser("watch", help="Poll telemetry periodically with optional low-power auto-cutoff")
+    s_watch.add_argument("--interval", type=float, default=10.0, help="Seconds between polls (default: 10)")
+    s_watch.add_argument("--auto-off-w", type=float, default=None, help="Turn OFF if power <= W for --hold samples")
+    s_watch.add_argument("--hold", type=int, default=5, help="Consecutive low-power samples before cutoff (default: 5)")
     s_set = sub.add_parser("set", help="Set any numeric DPID (cmd 3)")
     s_set.add_argument("dpid", type=int)
     s_set.add_argument("value", type=int)
@@ -93,25 +121,30 @@ def main() -> None:
     if args.action == "info":
         rpc(args.ip, CMD_INFO, {})
     elif args.action == "status":
-        d = {}
-        # Split into 2 small batches to stay within LN882H JSON buffer limits
-        for batch in (
-            [DPID_SWITCH, DPID_COUNTDOWN, DPID_POWER_ON, DPID_LED],
-            [DPID_ADDED_ENERGY, DPID_CURRENT, DPID_POWER, DPID_VOLTAGE, DPID_TOTAL_ENERGY, DPID_TIMER_STATUS],
-        ):
-            res = rpc(args.ip, CMD_QUERY, {"attr": batch})
-            d.update(res.get("msg", {}).get("data", {}))
+        d = read_status(args.ip)
         if d:
-            state = "ON" if d.get("1") else "OFF"
-            total_kwh = (d.get("42", 0) or 0) / 1000
-            print(
-                f"Switch: {state} | {d.get('29')} V | {d.get('27')} mA | {d.get('28')} W | "
-                f"Total: {total_kwh:.3f} kWh | PowerOn(18)={d.get('18')} | LED(19)={d.get('19')} | Countdown(2)={d.get('2')}s"
-            )
+            print(format_status(d))
     elif args.action == "on":
         rpc(args.ip, CMD_SET, {"attr": [DPID_SWITCH], "data": {str(DPID_SWITCH): 1}})
     elif args.action == "off":
         rpc(args.ip, CMD_SET, {"attr": [DPID_SWITCH], "data": {str(DPID_SWITCH): 0}})
+    elif args.action == "watch":
+        low_streak = 0
+        try:
+            while True:
+                d = read_status(args.ip, quiet=True)
+                ts = time.strftime("%H:%M:%S")
+                print(f"[{ts}] {format_status(d)}", flush=True)
+                if args.auto_off_w is not None and d.get("1"):
+                    watts = float(d.get("28", 0) or 0)
+                    low_streak = low_streak + 1 if watts <= args.auto_off_w else 0
+                    if low_streak >= args.hold:
+                        print(f"[{ts}] Power <= {args.auto_off_w} W for {args.hold} samples -> cutting OFF relay")
+                        rpc(args.ip, CMD_SET, {"attr": [DPID_SWITCH], "data": {str(DPID_SWITCH): 0}})
+                        break
+                time.sleep(args.interval)
+        except KeyboardInterrupt:
+            pass
     elif args.action == "set":
         rpc(args.ip, CMD_SET, {"attr": [args.dpid], "data": {str(args.dpid): args.value}})
     else:
