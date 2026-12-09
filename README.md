@@ -106,16 +106,31 @@ To evaluate what data leaves the local network when cloud access is allowed, we 
 
 ![Wireshark cleartext cloud HTTP:80 and TCP:8899 audit](docs/images/05-wireshark-cloud-cleartext-audit.png)
 
-Key passive audit observations:
+Key passive audit observations (re-validated across two separate captures: initial boot + live reconnect):
+* **Zero TLS Frames (`0` TLS packets across entire capture)** — every cloud exchange occurs in cleartext.
 * **Hardcoded External DNS (`1.1.1.1:53`)**: Despite DHCP advertising a local DNS resolver (`192.168.10.10`), the firmware queried `api-us.doiting.com` directly via `1.1.1.1:53` — showing that DNS-only blocking (e.g., Pi-hole) can be bypassed without router-level WAN firewall rules.
 * **Cleartext HTTP Status & OTA Check (`POST http://api-us.doiting.com/api/v2/device/status`, Port `80`)**:
   * Sent with `User-Agent: DoHome-HTTP-Client/2.1` (confirming the DoHome/Doiting firmware stack), transmitting `device_id`, the 32-character secret **`device_key`**, and `firmware_version` **without TLS (`CWE-319`)**.
-  * The server responded over plaintext HTTP with `uid`, `tcp_host`, `tcp_port`, and OTA metadata fields (`firmware_version`, `download_url`) — indicating an unencrypted OTA check channel (**`CWE-494`** risk if firmware signatures are not strictly enforced).
+  * The server responded over plaintext HTTP with `Access-Control-Allow-Origin: *` (`CWE-942`), `uid`, `tcp_host`, `tcp_port`, and OTA metadata fields (`firmware_version`, `download_url`) — indicating an unencrypted OTA check channel (**`CWE-494`** risk if firmware signatures are not strictly enforced in bootloader).
+
+![Wireshark Follow HTTP Stream blurred](docs/images/06-wireshark-follow-http80-blur.png)
+
 * **Cleartext Cloud Pub/Sub Broker (`50.116.19.128:8899`)**:
-  * Uses plaintext URL-encoded framing (`cmd=subscribe`, `cmd=keep`, `cmd=publish`) carrying `device_key`, switch commands, and live power telemetry without TLS or payload HMAC (**`CWE-319` / `CWE-345`**).
+  * Uses plaintext URL-encoded framing (`cmd=subscribe`, `cmd=keep`, `cmd=publish`) carrying switch commands and live power telemetry without TLS or payload HMAC (**`CWE-319` / `CWE-345`**).
+  * **14/14 (100%)** outbound data packets repeat the same static 32-char **`device_key`** on every single frame (`CWE-522`).
+
+![Wireshark Follow TCP Stream blurred](docs/images/07-wireshark-follow-tcp8899-blur.png)
+
+* **Deterministic Identifiers & Sequential Network Fields (`CWE-200` / `CWE-330`)**:
+  * `device_id` embeds the device's physical 12-hex MAC address directly (`did.endswith(mac) == True`), and cloud topics follow fixed patterns (`control_<did>` / `device_<did>`).
+  * lwIP IPv4 IDs (`0x0002` → `0x0007`) and ephemeral TCP source ports increment sequentially (re-validated shifting predictably from `49153` on boot to `49803` after ~650 reconnect attempts).
 * **Additional DPID Confirmed**: Cloud polling (`Frame #63–#64`) queried `[18, 19, 32]` and received `{"18":2,"19":1,"32":1}`, confirming **`DPID 32`** (*Overcurrent Protection*) is supported locally.
 
-> **Resulting Best Practice:** Keeping the MikroTik `out-interface=ether1 action=drop` rule permanently active (bound to both IP and MAC + static DHCP lease — blocking >15,700 outbound call-home packets in our lab) eliminates all cleartext cloud credential leakage while retaining 100% local functionality.
+> **Threat Model & Validation Scope:**
+> * **LAN-adjacent findings (`TCP:5555`)** were validated directly on the private lab network (not directly exposed to the internet behind NAT).
+> * **Cloud findings (`HTTP:80` & `TCP:8899`)** are passive protocol observations requiring an **on-path / MitM** attacker position — no active exploitation or testing was performed against third-party vendor servers, nor was bootloader OTA signature enforcement tested.
+>
+> **Resulting Best Practice:** Keeping the MikroTik `out-interface=ether1 action=drop` rule permanently active (bound to both IP and MAC + static DHCP lease — blocking >18,200 outbound call-home packets in our lab) eliminates all cleartext cloud credential leakage while retaining 100% local functionality.
 
 ---
 
@@ -180,14 +195,17 @@ export COZYLIFE_IP="192.168.10.15"
 
 ## Security Findings & Hardening
 
-| Finding | CWE | Severity | Technical Observation | Mitigation |
-| :--- | :---: | :---: | :--- | :--- |
-| **Cleartext Cloud `device_key` & Telemetry (`HTTP:80` & `TCP:8899`)** | `CWE-319` | **High** | Both `api-us.doiting.com:80` and broker `50.116.19.128:8899` run without TLS, transmitting the 32-char `device_key`, `uid`, and power telemetry in cleartext. | Block all outbound WAN forwarding on router (`src-mac-address` + `out-interface=ether1 action=drop`) + static DHCP lease. |
-| **Unencrypted OTA Metadata Channel (`HTTP:80`)** | `CWE-494` | **High** | Firmware update checks (`firmware_version`, `download_url`, `tcp_host`) are fetched over plaintext HTTP port `80` without TLS. | Isolate plug from WAN permanently; vendor fix requires HTTPS + signed OTA binaries. |
-| **Unauthenticated Plaintext Local RPC (`5555/tcp`)** | `CWE-306` | **High (LAN)** | Any host on the same Wi-Fi/LAN can read power telemetry, dump device metadata, and toggle AC relay without credentials or TLS. | Place IoT plugs on an isolated IoT VLAN and whitelist `TCP:5555` to trusted controller IPs only. |
-| **Unsigned Cloud Control Messages (`TCP:8899`)** | `CWE-345` | **Medium** | Incoming cloud commands (`cmd=publish`) lack TLS and cryptographic message authentication (HMAC). | Eliminated once WAN egress is blocked and only local control is used. |
-| **Embedded lwIP Socket Exhaustion** | `CWE-400` | **Medium (LAN)** | Rapid sequential TCP connections temporarily exhaust `LN882HKI` lwIP PCB/`TIME_WAIT` slots, causing brief `TimeoutError` (~10s recovery). | Rate-limit client polling and firewall `5555/tcp` from untrusted LAN hosts. |
-| **External DNS Fallback (`1.1.1.1:53`)** | — | **Low / Info** | Queries `1.1.1.1:53` directly despite a local DNS server advertised by DHCP, bypassing DNS-only adblock/IoT filters. | Enforce router-level L3/L4 egress drop rather than relying solely on DNS sinkholes. |
+| Finding | CWE | Severity | Attacker Position | Technical Observation | Mitigation |
+| :--- | :---: | :---: | :---: | :--- | :--- |
+| **Cleartext Cloud `device_key` & Telemetry (`HTTP:80` & `TCP:8899`)** | `CWE-319` | **High** | On-Path / MitM | `0` TLS frames; `api-us.doiting.com:80` and `50.116.19.128:8899` transmit `device_key`, `uid`, and power telemetry in cleartext. | Block all outbound WAN forwarding on router (`src-mac-address` + `out-interface=ether1 action=drop`) + static DHCP lease. |
+| **Unencrypted OTA Metadata Channel (`HTTP:80`)** | `CWE-494` | **High** | On-Path / MitM | Firmware update checks (`firmware_version`, `download_url`, `tcp_host`) run over plaintext HTTP port `80` without TLS. | Isolate plug from WAN permanently; vendor fix requires HTTPS + signed OTA binaries. |
+| **Unauthenticated Plaintext Local RPC (`5555/tcp`)** | `CWE-306` | **High** | LAN-Adjacent | Any host on the same Wi-Fi/LAN can read power telemetry, dump metadata, and toggle AC relay without credentials or TLS. | Place IoT plugs on an isolated IoT VLAN and whitelist `TCP:5555` to trusted controller IPs only. |
+| **Static `device_key` Repeated on Every Frame (`TCP:8899`)** | `CWE-522` | **Medium–High** | On-Path / MitM | `14/14` (100%) outbound broker frames resend the same static 32-char `device_key` instead of session tokens. | Eliminated once WAN egress is blocked; vendor fix requires TLS + ephemeral session auth. |
+| **Unsigned Cloud Control Messages (`TCP:8899`)** | `CWE-345` | **Medium** | On-Path / MitM | `14` inbound `cmd=publish` commands observed without TLS or cryptographic HMAC verification. | Eliminated once WAN egress is blocked and only local control is used. |
+| **Embedded lwIP Socket Exhaustion** | `CWE-400` | **Medium** | LAN-Adjacent | Rapid sequential TCP connections temporarily exhaust `LN882HKI` lwIP PCB/`TIME_WAIT` slots (`TimeoutError` ~10s recovery). | Rate-limit client polling and firewall `5555/tcp` from untrusted LAN hosts. |
+| **Deterministic `device_id` & Cloud Topics** | `CWE-200` | **Low–Medium** | LAN / On-Path | `device_id` embeds the 12-hex physical MAC address directly; broker topics follow `control_<did>` / `device_<did>`. | Restrict `TCP:5555` access on LAN and isolate WAN egress. |
+| **Permissive CORS on Device Status API (`HTTP:80`)** | `CWE-942` | **Low** | Server Config | `Access-Control-Allow-Origin: *` returned on `/api/v2/device/status` responses containing `uid` & OTA metadata. | Vendor-side hardening: restrict CORS policy on device API endpoints. |
+| **Sequential IP IDs, Ephemeral Ports & DNS Fallback** | `CWE-330` | **Low / Info** | On-Path / LAN | Sequential lwIP IP IDs (`0x0002..`), predictable source ports (`49153` → `49803`), and direct `1.1.1.1:53` queries bypassing local DNS. | Enforce router-level L3/L4 egress drop rather than relying solely on DNS sinkholes. |
 
 ---
 
